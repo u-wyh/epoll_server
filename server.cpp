@@ -6,6 +6,7 @@
 #include <chrono>
 #include <queue>
 #include <functional>
+#include <limits>
 #include <condition_variable>
 #include <sstream>
 #include <fstream>
@@ -156,10 +157,9 @@ private:
     mutex queueMutex;
     condition_variable condvar;
     atomic<bool> running{true};
-    atomic<size_t> target_thread_num;
 
 public:
-    ThreadPool(size_t threadNum) : target_thread_num(threadNum) {
+    ThreadPool(size_t threadNum) {
         resize(threadNum);
     }
     ~ThreadPool() { shutdown(); }
@@ -172,10 +172,18 @@ public:
     }
 
     void resize(size_t newSize) {
-        target_thread_num = newSize;
-        lock_guard<mutex> lock(queueMutex);
-        for (size_t i = workers.size(); i < newSize; ++i)
-            workers.emplace_back([this]() { worker_loop(); });
+        vector<thread> retired;
+        {
+            lock_guard<mutex> lock(queueMutex);
+            while (workers.size() > newSize) {
+                retired.push_back(move(workers.back()));
+                workers.pop_back();
+            }
+            for (size_t i = workers.size(); i < newSize; ++i)
+                workers.emplace_back([this, i]() { worker_loop(i); });
+        }
+        condvar.notify_all();
+        for (auto& worker : retired) worker.join();
         glog(LogLevel::INFO, "[ThreadPool] resized to " + to_string(newSize) + " threads");
     }
 
@@ -190,14 +198,15 @@ public:
         workers.clear();
     }
 
-    void worker_loop() {
+    void worker_loop(size_t index) {
         while (true) {
             function<void()> task;
             {
                 unique_lock<mutex> lock(queueMutex);
-                condvar.wait(lock, [this]() { return !tasks.empty() || !running; });
-                if (!running && tasks.empty()) return;
-                if (workers.size() > target_thread_num) return;
+                condvar.wait(lock, [this, index]() {
+                    return index >= workers.size() || !tasks.empty() || !running;
+                });
+                if (index >= workers.size() || (!running && tasks.empty())) return;
                 if (!tasks.empty()) { task = move(tasks.front()); tasks.pop(); }
             }
             if (task) {
@@ -425,8 +434,10 @@ public:
             return;
         }
         if (j.contains("thread_num")) {
-            int n = j["thread_num"];
-            if (n != cfg->thread_num) {
+            const auto& value = j["thread_num"];
+            if (!value.is_number_integer() || value < 1 || value > numeric_limits<int>::max()) {
+                glog(LogLevel::WARN, "[ConfigManager] invalid thread_num");
+            } else if (const auto n = value.get<int>(); n != cfg->thread_num) {
                 glog(LogLevel::INFO, "[ConfigManager] thread_num: " +
                      to_string(cfg->thread_num) + " -> " + to_string(n));
                 pool->resize(n);
