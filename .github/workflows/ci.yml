@@ -27,5 +27,8 @@ jobs:
       run: |
         make client
 
+    - name: Verify TCP echo
+      run: python3 tests/smoke.py ./server
+
     - name: List artifacts
       run: ls -l
