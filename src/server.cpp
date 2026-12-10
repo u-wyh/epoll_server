@@ -4,6 +4,7 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <queue>
 #include <functional>
 #include <limits>
@@ -510,17 +511,21 @@ int run_server() {
 }
 
 // ---- 父进程 Watchdog ----
-static pid_t g_child_pid = 0;
+static volatile sig_atomic_t g_child_pid = 0;
+static volatile sig_atomic_t g_watchdog_quit = 0;
 
 void watchdog_signal_handler(int sig) {
+    const int saved_errno = errno;
+    g_watchdog_quit = 1;
     if (g_child_pid > 0) kill(g_child_pid, sig);
+    errno = saved_errno;
 }
 
 int main() {
     signal(SIGINT,  watchdog_signal_handler);
     signal(SIGTERM, watchdog_signal_handler);
 
-    while (true) {
+    while (!g_watchdog_quit) {
         pid_t pid = fork();
         if (pid < 0) { perror("fork failed"); return 1; }
 
@@ -528,18 +533,25 @@ int main() {
             // 子进程：重置信号为默认，由 run_server 重新注册
             signal(SIGINT,  SIG_DFL);
             signal(SIGTERM, SIG_DFL);
+            if (g_watchdog_quit) _exit(0);
             g_child_quit = false;
             g_logger = nullptr;
             exit(run_server());
         }
 
         g_child_pid = pid;
+        // Signal delivery may precede the assignment immediately after fork().
+        if (g_watchdog_quit) kill(pid, SIGTERM);
         cout << "[Watchdog] started child pid=" << pid << endl;
 
         int status = 0;
-        cout<<pid<<endl;
-        waitpid(pid, &status, 0);
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
         g_child_pid = 0;
+        if (waited < 0) { perror("waitpid failed"); return 1; }
+        if (g_watchdog_quit) break;
 
         if (WIFEXITED(status)) {
             int code = WEXITSTATUS(status);
