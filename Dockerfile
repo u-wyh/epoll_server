@@ -8,7 +8,7 @@ RUN apt update && apt install -y g++ make nlohmann-json3-dev
 WORKDIR /app
 
 # 拷贝代码
-COPY server.cpp /app/
+COPY src/server.cpp /app/
 
 # 编译
 RUN g++ server.cpp -o server -std=c++17 -pthread -O2

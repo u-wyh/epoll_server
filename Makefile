@@ -9,8 +9,8 @@ SERVER := server
 CLIENT := client
 
 # 源文件
-SERVER_SRC := server.cpp
-CLIENT_SRC := client.cpp
+SERVER_SRC := src/server.cpp
+CLIENT_SRC := src/client.cpp
 
 # 默认目标
 all: $(SERVER) $(CLIENT)

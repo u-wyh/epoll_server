@@ -8,8 +8,8 @@
       "args": [],
       "stopAtEntry": false,
       "externalConsole": false,
-      "cwd": "/home/wyh/projects/epoll_server",
-      "program": "/home/wyh/projects/epoll_server/build/Debug/outDebug",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/server",
       "MIMode": "gdb",
       "miDebuggerPath": "gdb",
       "setupCommands": [

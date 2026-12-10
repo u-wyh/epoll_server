@@ -4,8 +4,10 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <queue>
 #include <functional>
+#include <limits>
 #include <condition_variable>
 #include <sstream>
 #include <fstream>
@@ -156,10 +158,9 @@ private:
     mutex queueMutex;
     condition_variable condvar;
     atomic<bool> running{true};
-    atomic<size_t> target_thread_num;
 
 public:
-    ThreadPool(size_t threadNum) : target_thread_num(threadNum) {
+    ThreadPool(size_t threadNum) {
         resize(threadNum);
     }
     ~ThreadPool() { shutdown(); }
@@ -172,10 +173,18 @@ public:
     }
 
     void resize(size_t newSize) {
-        target_thread_num = newSize;
-        lock_guard<mutex> lock(queueMutex);
-        for (size_t i = workers.size(); i < newSize; ++i)
-            workers.emplace_back([this]() { worker_loop(); });
+        vector<thread> retired;
+        {
+            lock_guard<mutex> lock(queueMutex);
+            while (workers.size() > newSize) {
+                retired.push_back(move(workers.back()));
+                workers.pop_back();
+            }
+            for (size_t i = workers.size(); i < newSize; ++i)
+                workers.emplace_back([this, i]() { worker_loop(i); });
+        }
+        condvar.notify_all();
+        for (auto& worker : retired) worker.join();
         glog(LogLevel::INFO, "[ThreadPool] resized to " + to_string(newSize) + " threads");
     }
 
@@ -190,14 +199,15 @@ public:
         workers.clear();
     }
 
-    void worker_loop() {
+    void worker_loop(size_t index) {
         while (true) {
             function<void()> task;
             {
                 unique_lock<mutex> lock(queueMutex);
-                condvar.wait(lock, [this]() { return !tasks.empty() || !running; });
-                if (!running && tasks.empty()) return;
-                if (workers.size() > target_thread_num) return;
+                condvar.wait(lock, [this, index]() {
+                    return index >= workers.size() || !tasks.empty() || !running;
+                });
+                if (index >= workers.size() || (!running && tasks.empty())) return;
                 if (!tasks.empty()) { task = move(tasks.front()); tasks.pop(); }
             }
             if (task) {
@@ -425,8 +435,10 @@ public:
             return;
         }
         if (j.contains("thread_num")) {
-            int n = j["thread_num"];
-            if (n != cfg->thread_num) {
+            const auto& value = j["thread_num"];
+            if (!value.is_number_integer() || value < 1 || value > numeric_limits<int>::max()) {
+                glog(LogLevel::WARN, "[ConfigManager] invalid thread_num");
+            } else if (const auto n = value.get<int>(); n != cfg->thread_num) {
                 glog(LogLevel::INFO, "[ConfigManager] thread_num: " +
                      to_string(cfg->thread_num) + " -> " + to_string(n));
                 pool->resize(n);
@@ -499,17 +511,21 @@ int run_server() {
 }
 
 // ---- 父进程 Watchdog ----
-static pid_t g_child_pid = 0;
+static volatile sig_atomic_t g_child_pid = 0;
+static volatile sig_atomic_t g_watchdog_quit = 0;
 
 void watchdog_signal_handler(int sig) {
+    const int saved_errno = errno;
+    g_watchdog_quit = 1;
     if (g_child_pid > 0) kill(g_child_pid, sig);
+    errno = saved_errno;
 }
 
 int main() {
     signal(SIGINT,  watchdog_signal_handler);
     signal(SIGTERM, watchdog_signal_handler);
 
-    while (true) {
+    while (!g_watchdog_quit) {
         pid_t pid = fork();
         if (pid < 0) { perror("fork failed"); return 1; }
 
@@ -517,18 +533,25 @@ int main() {
             // 子进程：重置信号为默认，由 run_server 重新注册
             signal(SIGINT,  SIG_DFL);
             signal(SIGTERM, SIG_DFL);
+            if (g_watchdog_quit) _exit(0);
             g_child_quit = false;
             g_logger = nullptr;
             exit(run_server());
         }
 
         g_child_pid = pid;
+        // Signal delivery may precede the assignment immediately after fork().
+        if (g_watchdog_quit) kill(pid, SIGTERM);
         cout << "[Watchdog] started child pid=" << pid << endl;
 
         int status = 0;
-        cout<<pid<<endl;
-        waitpid(pid, &status, 0);
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
         g_child_pid = 0;
+        if (waited < 0) { perror("waitpid failed"); return 1; }
+        if (g_watchdog_quit) break;
 
         if (WIFEXITED(status)) {
             int code = WEXITSTATUS(status);
